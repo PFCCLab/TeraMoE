@@ -142,6 +142,7 @@ class TeraMoENode:
         combine_overlap_ratio: float,
         activation: dict[str, int | float],
         barrier_async: bool,
+        recompute_moe_gate_up: bool,
     ):
         self.buffer = buffer
         self.hidden_states = hidden_states
@@ -152,12 +153,14 @@ class TeraMoENode:
         self.group = group
         self.num_experts = num_experts
         self.fp8 = fp8
-        self.fp8_wgrad = fp8_wgrad
+        self.fp8_wgrad = False
         self.chunk_size = chunk_size
         self.num_calc_sms = num_calc_sms
         self.combine_overlap_ratio = combine_overlap_ratio
         self.activation = activation
         self.barrier_async = barrier_async
+        self.recompute_moe_gate_up = recompute_moe_gate_up
+
         # Optional backward callback bwd_hook(kind, phase), set by forward_autograd.
         # None (default) = no call at all. Only wired into _backward_fp8_bf16_wgrad(+_wait) and backward_wait:
         #   ("dispatch","pre") / ("dispatch","done") / ("combine","pre") / ("combine","post") around the backward
@@ -190,9 +193,13 @@ class TeraMoENode:
             warning_once("TeraMoE: overlap mode doesn't support UltraEP with bf16. "
                          "Fallback to serial mode.")
             self.enable_overlap = False
-        if num_replicas > 0 and self.fp8 and self.fp8_wgrad:
-            warning_once("TeraMoE: UltraEP doesn't support fp8_wgrad. Fallback to bf16_wgrad.")
-            self.fp8_wgrad = False
+        if self.fp8 and fp8_wgrad:
+            warning_once("TeraMoE: fp8_wgrad is not supported. Fallback to bf16_wgrad.")
+
+    def _barrier_ep_once(self):
+        if self.barrier_ep_event is not None and not self.barrier_async:
+            self.barrier_ep_event.synchronize()
+        self.barrier_ep_event = None
 
     def _prepare_dispatch(self):
         # CPU should wait at the point where all ranks finished all_reduce
@@ -237,9 +244,7 @@ class TeraMoENode:
         self.max_tokens_per_card = async_offload(max_tokens_per_card)
 
     def _dispatch(self, x: Tensor, chunk: bool = False):
-        if not self.barrier_async and self.barrier_ep_event is not None:
-            self.barrier_ep_event.synchronize()
-            self.barrier_ep_event = None
+        self._barrier_ep_once()
 
         chunk_args = dict(
             unzip_alignment=FP8_ALIGN,
@@ -264,13 +269,14 @@ class TeraMoENode:
 
         return recv_x, recv_token_indices, recv_token_probs, event, *chunk_outs
 
-    def _weight_sync(self, weights, num_sms=16):
+    def _weight_sync(self, num_sms=16):
         if self.fp8:
-            (w1, w1_scale), (w2, w2_scale) = weights
-            weights = (w1, w1_scale.mT, w2, w2_scale.mT)
+            (w1, w1_scale), (w2, w2_scale) = self.w_gateup_m, self.w_down_m
             _, H, I = w2.shape
+            weights = (w1, w1_scale.mT, w2, w2_scale.mT)
         else:
-            _, H, I = weights[1].shape
+            _, H, I = self.w_down.shape
+            weights = (self.w_gateup, self.w_down)
 
         paddle.base.core.nvprof_nvtx_push("weight_sync")
         out, event = self.buffer.weight_sync(
@@ -280,8 +286,10 @@ class TeraMoENode:
 
         if self.fp8:
             w1, w1_scale, w2, w2_scale = out
-            out = ((w1, w1_scale.mT), (w2, w2_scale.mT))
-        return out, event
+            self.w_gateup_r, self.w_down_r = (w1, w1_scale.mT), (w2, w2_scale.mT)
+        else:
+            self.w_gateup_r, self.w_down_r = out
+        return event
 
     def _get_replica_grads(self):
         _, I, H = self.w_down.shape
@@ -309,6 +317,57 @@ class TeraMoENode:
 
         return event
 
+    def _bf16_grouped_gemm(self, x, w_master, w_replica, y, transpose):
+        func = (deep_gemm.m_grouped_bf16_gemm_nt_contiguous if transpose else
+                deep_gemm.m_grouped_bf16_gemm_nn_contiguous)
+
+        if w_replica is None:
+            func(x, w_master, y, self.m_indices)
+            return
+
+        M = self.m_start[len(self.w_gateup)]
+        func(x[:M], w_master, y[:M], self.m_indices)
+        func(x[M:], w_replica, y[M:], self.m_indices_replica)
+
+    def _bf16_gateup(self, x, y, transpose=False):
+        self._bf16_grouped_gemm(x, self.w_gateup, self.w_gateup_r, y, transpose)
+
+    def _bf16_down(self, x, y, transpose=False):
+        self._bf16_grouped_gemm(x, self.w_down, self.w_down_r, y, transpose)
+
+    def _fp8_grouped_gemm(self, x, scale, w_master, w_replica, y):
+        if w_replica is None:
+            deep_gemm.m_grouped_fp8_gemm_nt_contiguous((x, scale), w_master, y, self.m_indices)
+            return
+
+        M = self.m_start[len(self.w_gateup)]
+        deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
+            (x[:M], scale[:M].T.contiguous().T), w_master, y[:M], self.m_indices)
+        deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
+            (x[M:], scale[M:].T.contiguous().T), w_replica, y[M:], self.m_indices_replica)
+
+    def _fp8_gateup(self, x, scale, y):
+        self._fp8_grouped_gemm(x, scale, self.w_gateup_m, self.w_gateup_r, y)
+
+    def _fp8_down(self, x, scale, y):
+        self._fp8_grouped_gemm(x, scale, self.w_down_m, self.w_down_r, y)
+
+    def _gen_cpu_layout(self):
+        ks_cpu, m_start = [], [0]
+        for n in self.tokens_per_expert:
+            ks_cpu.append((n + FP8_ALIGN - 1) // FP8_ALIGN * FP8_ALIGN)
+            m_start.append(m_start[-1] + ks_cpu[-1])
+        self.ks_cpu = ks_cpu
+        self.m_start = m_start
+
+    def _gen_m_indices(self):
+        self.m_indices = deep_gemm.gen_m_indices(
+            self.tokens_per_expert_gpu, self.m_start[-1], FP8_ALIGN)
+        if self.num_replicas > 0:
+            E = len(self.w_gateup)
+            M = self.m_start[E]
+            self.m_indices, self.m_indices_replica = self.m_indices[:M], self.m_indices[M:] - E
+
     def forward(self):
         """Forward dispatch, compute and combine.
 
@@ -321,6 +380,7 @@ class TeraMoENode:
 
         paddle.base.core.nvprof_nvtx_push("teramoe_forward")
         self.dispatch_timer.start()
+        self.w_gateup_m = self.w_gateup_r = self.w_down_m = self.w_down_r = None
 
         if self.num_replicas > 0:
             paddle.base.core.nvprof_nvtx_push("update_placement")
@@ -402,47 +462,45 @@ class TeraMoENode:
             self.combine_timer.start()
             task_launcher.run_combine_overlap()
 
-        self.o1 = o1
+        self.o1 = None if self.recompute_moe_gate_up else o1
         self.out = out
         self.combine_done_event = event
 
         ################################ WGRAD #################################
 
-        ks_cpu, m_start = [], [0]
-        for n in self.tokens_per_expert:
-            ks_cpu.append((n + FP8_ALIGN - 1) // FP8_ALIGN * FP8_ALIGN)
-            m_start.append(m_start[-1] + ks_cpu[-1])
-
+        self._gen_cpu_layout()
         async_load = AsyncLoad()
-        t = async_load(ks_cpu + m_start, dtype="int32")
-        self.grouped_layout, self.m_start = t[:len(ks_cpu)], t[len(ks_cpu):]
-        self.ks_cpu = ks_cpu
+        self.grouped_layout, self.m_start_gpu, self.tokens_per_expert_gpu = async_load(
+            self.ks_cpu, self.m_start, self.tokens_per_expert, dtype="int32")
 
         # 提前为 wgrad 恢复顺序
         ordered_to_atomic = paddle.empty([num_unzipped_tokens], dtype="int32")
-        deep_gemm.sort_map(zip_to_atomic, self.m_start, num_unzipped_tokens, None,
+        deep_gemm.sort_map(zip_to_atomic, self.m_start_gpu, num_unzipped_tokens, None,
                            ordered_to_atomic)
         self.x = deep_gemm.token_gather(unzipped_tokens, ordered_to_atomic)
+
+        # 开启重计算时, x/o1/probs 均使用 ordered 序, zip_to_atomic 需改写成 zip_to_ordered
+        if self.recompute_moe_gate_up:
+            atomic_to_ordered = paddle.empty([num_unzipped_tokens + 1], dtype="int32").scatter_(
+                ordered_to_atomic, paddle.arange(num_unzipped_tokens, dtype="int32"))
+            self.zip_to_atomic = atomic_to_ordered.gather(zip_to_atomic.flatten()).reshape(
+                zip_to_atomic.shape)  # only hit slots are valid
+            self.unzipped_probs = deep_gemm.token_gather(
+                self.unzipped_probs.unsqueeze(1), ordered_to_atomic).squeeze(1)
 
     def _forward_fp8(self):
         ########################### DISPATCH FORWARD ###########################
 
         self._prepare_dispatch()
 
-        w_gateup, w_down = self.w_gateup, self.w_down
-        H, I = w_gateup.shape[1], w_down.shape[1]
-        w_gateup_t = get_quant_weight(w_gateup, transpose=True)
-        w_down_t = get_quant_weight(w_down, transpose=True)
+        self.w_gateup_m = get_quant_weight(self.w_gateup, transpose=True)
+        self.w_down_m = get_quant_weight(self.w_down, transpose=True)
 
-        REPLICA = self.num_replicas > 0
-        if REPLICA:
+        if self.num_replicas > 0:
             # weight_sync is on the same stream with dispatch and has nothing to overlap.
             # Use more SMs to make it as fast as possible
-            (w_gateup_replica, w_down_replica), _ = self._weight_sync(
-                (w_gateup_t, w_down_t), self.buffer.num_sms)
+            self._weight_sync(self.buffer.num_sms)
             prioritize_comm_stream()
-        else:
-            w_gateup_replica, w_down_replica = None, None
 
         hidden_states = quant_input(self.hidden_states)
         del self.hidden_states
@@ -461,13 +519,13 @@ class TeraMoENode:
         self.unzipped_x = unzipped_x
         self.unzipped_probs = unzipped_probs
         self.zip_to_atomic = zip_to_atomic
-        if not self.fp8_wgrad:
-            self.recv_token_indices = recv_token_indices
+        self.recv_token_indices = recv_token_indices
 
         ############################# GEMM FORWARD #############################
 
         num_recv_tokens = len(recv_x[0])
         num_unzipped_tokens = len(unzipped_tokens)
+        _, I, H = self.w_down.shape
 
         o1 = paddle.empty([num_unzipped_tokens, 2 * I], dtype="bfloat16")
         o2_fp8 = paddle.empty([num_unzipped_tokens, I], dtype="float8_e4m3fn")
@@ -480,14 +538,14 @@ class TeraMoENode:
 
         funcs = [
             lambda task_idx: deep_gemm.fp8_chunk_gemm_nt(
-                unzipped_x, w_gateup_t, o1, task_queue, task_idx, w_gateup_replica),
+                unzipped_x, self.w_gateup_m, o1, task_queue, task_idx, self.w_gateup_r),
             lambda task_idx, end=None: deep_gemm.chunk_weighted_swiglu(
                 o1, unzipped_probs, o2_fp8,
                 task_queue if end is None else task_queue[task_idx:end],
                 task_idx if end is None else -1,
                 self.chunk_size, **self.activation, o2_scales=o2_scale),
             lambda task_idx: deep_gemm.fp8_chunk_gemm_nt(
-                (o2_fp8, o2_scale), w_down_t, o3, task_queue, task_idx, w_down_replica),
+                (o2_fp8, o2_scale), self.w_down_m, o3, task_queue, task_idx, self.w_down_r),
             lambda task_idx, end=None: deep_gemm.chunk_zip(
                 o3, zipped_out, atomic_to_zip, zip_to_atomic, recv_token_indices, num_valid_topk,
                 token_done, zip_done,
@@ -518,40 +576,33 @@ class TeraMoENode:
             self.combine_timer.start()
             task_launcher.run_combine_overlap()
 
-        self.o1 = o1
         self.out = out
         self.combine_done_event = event
 
         ################################ WGRAD #################################
 
-        # 各专家 token 数重新向 512 对齐
-        ks_cpu, m_start, m_start_wgrad = [], [0], [0]
-        wgrad_align = QUANT_BLOCK_SIZE if self.fp8_wgrad else FP8_ALIGN
-        for n in self.tokens_per_expert:
-            ks_cpu.append((n + wgrad_align - 1) // wgrad_align * wgrad_align)
-            m_start.append(m_start[-1] + (n + FP8_ALIGN - 1) // FP8_ALIGN * FP8_ALIGN)
-            m_start_wgrad.append(m_start_wgrad[-1] + ks_cpu[-1])
-        self.ks_cpu = ks_cpu
-        self.m_start_wgrad = m_start_wgrad
-
+        self._gen_cpu_layout()
         async_load = AsyncLoad()
-        t = async_load(ks_cpu + m_start + m_start_wgrad + self.tokens_per_expert, dtype="int32")
-        self.grouped_layout = t[:len(ks_cpu)]
-        self.m_start_gpu = t[len(ks_cpu) : len(ks_cpu) + len(m_start)]
-        self.m_start_wgrad_gpu = t[len(ks_cpu) + len(m_start) : len(ks_cpu) + len(m_start) * 2]
-        self.tokens_per_expert_gpu = t[len(ks_cpu) + len(m_start) * 2:]
+        self.grouped_layout, self.m_start_gpu, self.tokens_per_expert_gpu = async_load(
+            self.ks_cpu, self.m_start, self.tokens_per_expert, dtype="int32")
 
-        self.ordered_to_zip = paddle.empty([m_start_wgrad[-1]], dtype="int32")
+        self.ordered_to_zip = paddle.empty([num_unzipped_tokens], dtype="int32")
         self.ordered_to_atomic = paddle.empty_like(self.ordered_to_zip)
-        deep_gemm.sort_map(zip_to_atomic, self.m_start_gpu, m_start_wgrad[-1],
-                           self.ordered_to_zip, self.ordered_to_atomic, self.m_start_wgrad_gpu)
+        deep_gemm.sort_map(zip_to_atomic, self.m_start_gpu, num_unzipped_tokens,
+                           self.ordered_to_zip, self.ordered_to_atomic)
 
         # 提前为 bf16_wgrad 恢复顺序
-        if not self.fp8_wgrad:
-            self.o1 = deep_gemm.token_gather(self.o1, self.ordered_to_atomic)
-            self.unzipped_probs = deep_gemm.token_gather(
-                self.unzipped_probs.unsqueeze(1), self.ordered_to_atomic).squeeze(1)
-            self.recv_token_indices = self.recv_token_indices.cast("int32")
+        if self.recompute_moe_gate_up:
+            del o1
+            self.unzipped_x = (
+                deep_gemm.token_gather(self.unzipped_x[0], self.ordered_to_atomic),
+                deep_gemm.token_gather(self.unzipped_x[1].contiguous(),
+                                       self.ordered_to_atomic).T.contiguous().T)
+        else:
+            self.o1 = deep_gemm.token_gather(o1, self.ordered_to_atomic)
+        self.unzipped_probs = deep_gemm.token_gather(
+            self.unzipped_probs.unsqueeze(1), self.ordered_to_atomic).squeeze(1)
+        self.recv_token_indices = self.recv_token_indices.cast("int32")
 
     def _forward_serial(self):
         """Simple fallback for intranode."""
@@ -566,27 +617,16 @@ class TeraMoENode:
 
         ########## METADATA ###########
 
-        w_gateup, w_down = self.w_gateup, self.w_down
-        E, I, H = w_down.shape
+        E, I, H = self.w_down.shape
         if self.fp8:
-            w_gateup_t = get_quant_weight(w_gateup, transpose=True)
-            w_down_t = get_quant_weight(w_down, transpose=True)
+            self.w_gateup_m = get_quant_weight(self.w_gateup, transpose=True)
+            self.w_down_m = get_quant_weight(self.w_down, transpose=True)
 
-        ks_cpu = []
-        for i, n in enumerate(self.tokens_per_expert):
-            ks_cpu.append((n + FP8_ALIGN - 1) // FP8_ALIGN * FP8_ALIGN)
+        self._gen_cpu_layout()
         async_load = AsyncLoad()
-        self.ks_cpu = ks_cpu
-        t = async_load(ks_cpu + self.tokens_per_expert, dtype="int32")
-        self.grouped_layout = t[:len(ks_cpu)]
-        self.tokens_per_expert_gpu = t[len(ks_cpu):]
-        self.m_indices = deep_gemm.gen_m_indices(
-            self.tokens_per_expert_gpu, sum(ks_cpu), FP8_ALIGN)
-
-        M = sum(self.ks_cpu[:E])
-        REPLICA = self.num_replicas > 0
-        if REPLICA:
-            self.m_indices, self.m_indices_replica = self.m_indices[:M], self.m_indices[M:] - E
+        self.grouped_layout, self.tokens_per_expert_gpu = async_load(
+            self.ks_cpu, self.tokens_per_expert, dtype="int32")
+        self._gen_m_indices()
 
         task_queue_np = make_batch_task_queue(self.tokens_per_expert)
         async_load.wait()
@@ -596,15 +636,12 @@ class TeraMoENode:
         self.compute_timer.start()
 
         del hidden_states
-        self.recv_x = recv_x
         recv_token_indices = recv_token_indices.cast("int32")
         self.recv_token_indices = recv_token_indices
 
         ############################# GEMM FORWARD #############################
 
-        if REPLICA:
-            (w_gateup_replica, w_down_replica), event = self._weight_sync(
-                (w_gateup_t, w_down_t) if self.fp8 else (w_gateup, w_down))
+        event = self._weight_sync() if self.num_replicas > 0 else None
 
         if self.fp8:
             recv_x, recv_scale = recv_x
@@ -617,47 +654,40 @@ class TeraMoENode:
                 padding_alignment=FP8_ALIGN, num_experts=self.num_permute_experts,
                 tokens_per_expert=self.tokens_per_expert, using_ue8m0_scale=True)
 
-        event.current_stream_wait() if REPLICA else ()
+        del recv_x, recv_scale
+        event.current_stream_wait() if self.num_replicas > 0 else ()
         num_unzipped_tokens = len(x)
 
         if self.fp8:
             o1 = paddle.empty([num_unzipped_tokens, 2 * I], dtype="bfloat16")
-            deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
-                (x[:M], x_scale[:M].T.contiguous().T), w_gateup_t, o1[:M], self.m_indices)
-            deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
-                (x[M:], x_scale[M:].T.contiguous().T), w_gateup_replica, o1[M:],
-                self.m_indices_replica) if REPLICA else ()
-            del x, x_scale
+            x_scale = x_scale.T.contiguous().T  # moe_permute outputs non-transposed scale
+            self._fp8_gateup(x, x_scale, o1)
 
             o2_fp8 = paddle.empty([num_unzipped_tokens, I], dtype="float8_e4m3fn")
             o2_scale = paddle.empty([I // QUANT_BLOCK_SIZE, num_unzipped_tokens], dtype="int32").T
             deep_gemm.chunk_weighted_swiglu(
                 o1, unzipped_probs, o2_fp8, async_load(task_queue_np), task_idx=-1,
                 chunk_size=FP8_ALIGN, **self.activation, o2_scales=o2_scale)
+            self.o1 = None if self.recompute_moe_gate_up else o1
+            del o1
 
             o3 = paddle.empty([num_unzipped_tokens, H], dtype="bfloat16")
-            deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
-                (o2_fp8[:M], o2_scale[:M].T.contiguous().T), w_down_t, o3[:M], self.m_indices)
-            deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
-                (o2_fp8[M:], o2_scale[M:].T.contiguous().T), w_down_replica, o3[M:],
-                self.m_indices_replica) if REPLICA else ()
+            self._fp8_down(o2_fp8, o2_scale, o3)
+
             del o2_fp8, o2_scale
         else:
             o1 = paddle.empty([num_unzipped_tokens, 2 * I], dtype="bfloat16")
-            deep_gemm.m_grouped_bf16_gemm_nn_contiguous(x[:M], w_gateup, o1[:M], self.m_indices)
-            deep_gemm.m_grouped_bf16_gemm_nn_contiguous(
-                x[M:], w_gateup_replica, o1[M:], self.m_indices_replica) if REPLICA else ()
-            del x
+            self._bf16_gateup(x, o1)
 
             o2 = paddle.empty([num_unzipped_tokens, I], dtype="bfloat16")
             deep_gemm.chunk_weighted_swiglu(
                 o1, unzipped_probs, o2, async_load(task_queue_np), task_idx=-1,
                 chunk_size=FP8_ALIGN, **self.activation)
+            self.o1 = None if self.recompute_moe_gate_up else o1
+            del o1
 
             o3 = paddle.empty([num_unzipped_tokens, H], dtype="bfloat16")
-            deep_gemm.m_grouped_bf16_gemm_nn_contiguous(o2[:M], w_down, o3[:M], self.m_indices)
-            deep_gemm.m_grouped_bf16_gemm_nn_contiguous(
-                o2[M:], w_down_replica, o3[M:], self.m_indices_replica) if REPLICA else ()
+            self._bf16_down(o2, o3)
             del o2
 
         ########################### COMBINE FORWARD ###########################
@@ -677,7 +707,8 @@ class TeraMoENode:
                 allocate_on_comm_stream=False)
 
         self.unzipped_probs = unzipped_probs
-        self.o1 = o1
+        self.x = (x, x_scale) if self.fp8 else x
+        self.rowmap = rowmap
         self.out = out
         self.combine_done_event = event
 
@@ -691,6 +722,7 @@ class TeraMoENode:
         self.tokens_per_card_max_mean_ratio = (
             self.max_tokens_per_card.item() / self.avg_tokens_per_card)
         del self.out, self.combine_done_event, self.max_tokens_per_card
+        del self.w_gateup_m, self.w_gateup_r, self.w_down_m, self.w_down_r
         return out
 
     def backward(self, dout: Tensor):
@@ -704,13 +736,27 @@ class TeraMoENode:
                 "TeraMoE bwd_hook is only wired into _backward_fp8_bf16_wgrad (enable_overlap, fp8, "
                 f"not fp8_wgrad); got enable_overlap={self.enable_overlap} fp8={self.fp8} "
                 f"fp8_wgrad={self.fp8_wgrad}.")
+
         paddle.base.core.nvprof_nvtx_push("teramoe_backward")
+        dist.all_reduce(paddle.empty([1], dtype="int32"), group=self.group)
+        self.barrier_ep_event = _global_barrier_ep_event
+        self.barrier_ep_event.record()
+        self.w_gateup_m = self.w_gateup_r = self.w_down_m = self.w_down_r = None
+
+        # 重计算 gateup 与 dispatch 进行 overlap, 需要提前准备好 weight
+        if self.recompute_moe_gate_up:
+            if self.fp8:
+                self.w_gateup_m = get_quant_weight(self.w_gateup, transpose=True)
+                self.w_down_m = get_quant_weight(self.w_down, transpose=True)
+            if self.num_replicas > 0:
+                self._barrier_ep_once()
+                self._weight_sync(self.buffer.num_sms).current_stream_wait()
+
+        self._barrier_ep_once()
+
         if self.enable_overlap:
             if self.fp8:
-                if self.fp8_wgrad:
-                    self._backward_fp8(dout)
-                else:
-                    self._backward_fp8_bf16_wgrad(dout)
+                self._backward_fp8_bf16_wgrad(dout)
             else:
                 self._backward_bf16(dout)
         else:
@@ -735,6 +781,12 @@ class TeraMoENode:
         H, I = w_gateup.shape[1], w_down.shape[1]
         num_recv_tokens = len(recv_token_probs)
         num_unzipped_tokens = len(do3)
+
+        if self.recompute_moe_gate_up:
+            deep_gemm.set_num_sms(self.num_calc_sms)
+            self._gen_m_indices()
+            self.o1 = paddle.empty([num_unzipped_tokens, 2 * I], dtype="bfloat16")
+            deep_gemm.m_grouped_bf16_gemm_nn_contiguous(self.x, w_gateup, self.o1, self.m_indices)
 
         dx = paddle.empty([num_unzipped_tokens, H], dtype="bfloat16")
         do1 = paddle.empty([num_unzipped_tokens, 2 * I], dtype="bfloat16")
@@ -785,7 +837,7 @@ class TeraMoENode:
         paddle.base.core.nvprof_nvtx_push("wgrad")
 
         ordered_to_atomic = paddle.empty([num_unzipped_tokens], dtype="int32")
-        deep_gemm.sort_map(zip_to_atomic_bwd, self.m_start, num_unzipped_tokens, None,
+        deep_gemm.sort_map(zip_to_atomic_bwd, self.m_start_gpu, num_unzipped_tokens, None,
                            ordered_to_atomic)
 
         do1_wgrad = deep_gemm.token_gather(do1, ordered_to_atomic)
@@ -798,101 +850,13 @@ class TeraMoENode:
         paddle.base.core.nvprof_nvtx_pop()
 
     def _backward_fp8(self, dout: Tensor):
-        ########################### COMBINE BACKWARD ###########################
-
-        dout_quant = quant_input(dout)
-
-        (
-            _, recv_token_indices, recv_token_probs, event, do3, _, atomic_to_zip_bwd,
-            zip_to_atomic_bwd, num_valid_topk, task_queue
-        ) = self._dispatch(dout_quant, chunk=True)
-
-        del self.token_indices, self.token_probs, self.dispatch_layout
-
-        do3_fp8, do3_scale = do3
-        do3 = (do3_fp8, do3_scale.T)
-
-        # 将 wgrad 的 x requant 提前到 dispatch overlap, 因为一般 gemm 刚开始都在空等
-        x_w = deep_gemm.requant_wgrad_input(*self.unzipped_x, self.ordered_to_atomic)
-        del self.unzipped_x
-
-        ############################ GEMM BACKWARD #############################
-
-        w_gateup, w_down = self.w_gateup, self.w_down
-        H, I = w_gateup.shape[1], w_down.shape[1]
-        num_recv_tokens = len(recv_token_probs)
-        num_unzipped_tokens = len(do3_fp8)
-
-        w_gateup_n = get_quant_weight(w_gateup)
-        w_down_n = get_quant_weight(w_down)
-
-        do2 = paddle.empty([num_unzipped_tokens, I], dtype="bfloat16")
-        dx = paddle.empty([num_unzipped_tokens, H], dtype="bfloat16")
-        do1_fp8 = paddle.empty([num_unzipped_tokens, 2 * I], dtype="float8_e4m3fn")
-        do1_scale = paddle.empty([2 * I // QUANT_BLOCK_SIZE, num_unzipped_tokens], dtype="int32").T
-        do1 = (do1_fp8, do1_scale)
-        o2_bwd_fp8 = paddle.empty([num_unzipped_tokens, I], dtype="float8_e4m3fn")
-        o2_bwd_scale = paddle.empty([I // QUANT_BLOCK_SIZE, num_unzipped_tokens], dtype="int32").T
-        o2_bwd = (o2_bwd_fp8, o2_bwd_scale)
-        drecv_x = paddle.empty([num_recv_tokens, H], dtype="bfloat16")
-        drecv_probs = paddle.zeros_like(recv_token_probs)  # 无效位预先填0
-
-        token_done = paddle.zeros([num_recv_tokens], dtype="int32")
-        zip_done = paddle.zeros([num_recv_tokens], dtype="int32")
-
-        funcs = [
-            lambda task_idx: deep_gemm.fp8_chunk_gemm_nt(do3, w_down_n, do2, task_queue, task_idx),
-            lambda task_idx: deep_gemm.chunk_weighted_swiglu_grad(
-                self.o1, self.unzipped_probs, do2, o2_bwd_fp8, do1_fp8, drecv_probs,
-                atomic_to_zip_bwd, self.zip_to_atomic, recv_token_indices, task_queue, task_idx,
-                self.chunk_size, **self.activation,
-                o2_bwd_scales=o2_bwd_scale, do1_scales=do1_scale),
-            lambda task_idx: deep_gemm.fp8_chunk_gemm_nt(
-                do1, w_gateup_n, dx, task_queue, task_idx),
-            lambda task_idx: deep_gemm.chunk_zip(
-                dx, drecv_x, atomic_to_zip_bwd, zip_to_atomic_bwd, recv_token_indices,
-                num_valid_topk, token_done, zip_done, task_queue, task_idx, self.chunk_size),
-        ]
-
-        task_launcher = GroupedTaskLauncher(funcs, len(task_queue), event)
-
-        deep_gemm.set_num_sms(self.num_calc_sms)
-        task_launcher.run_dispatch_overlap()
-
-        deep_gemm.set_num_sms(0)
-        task_launcher.run_compute()
-
-        ########################## DISPATCH BACKWARD ###########################
-
-        dhidden_states, dtoken_probs, event = self.buffer.combine(
-            drecv_x, self.handle, drecv_probs, async_finish=True, allocate_on_comm_stream=False)
-
-        deep_gemm.set_num_sms(self.num_calc_sms)
-        # NOTES: 反向不使用 combine overlap, 因为已经有计算量较大的 wgrad, 足以填满甚至超出 combine
-
-        del self.o1, self.unzipped_probs, self.zip_to_atomic
-        self.input_grads = (dhidden_states, dtoken_probs)
-        self.combine_done_event = event
-
-        ################################ WGRAD #################################
-
-        paddle.base.core.nvprof_nvtx_push("wgrad")
-
-        ordered_to_atomic = self.ordered_to_zip  # reuse forward map
-        deep_gemm.sort_map(zip_to_atomic_bwd, self.m_start_gpu, self.m_start_wgrad[-1], None,
-                           ordered_to_atomic, self.m_start_wgrad_gpu)
-
-        do1_w = deep_gemm.requant_wgrad_input(*do1, ordered_to_atomic)
-        o2_w = deep_gemm.requant_wgrad_input(*o2_bwd, ordered_to_atomic)
-        do3_w = deep_gemm.requant_wgrad_input(*do3, ordered_to_atomic)
-
-        fp8_weight_grad(x_w, do1_w, w_gateup, self.ks_cpu, self.grouped_layout)
-        fp8_weight_grad(o2_w, do3_w, w_down, self.ks_cpu, self.grouped_layout)
-
-        paddle.base.core.nvprof_nvtx_pop()
+        raise NotImplementedError
 
     def _backward_fp8_bf16_wgrad(self, dout: Tensor):
         ########################### COMBINE BACKWARD ###########################
+
+        deep_gemm.set_num_sms(self.num_calc_sms)
+        E, I, H = self.w_down.shape
 
         # 非 chunk 模式, 可以使用 cache mode, 发送 BF16
         if self.bwd_hook is not None:
@@ -902,26 +866,32 @@ class TeraMoENode:
                 dout, handle=self.handle, async_finish=True, previous_event=event,
                 allocate_on_comm_stream=False)
 
+            if self.recompute_moe_gate_up:
+                self._gen_m_indices()
+                self.o1 = paddle.empty([len(self.unzipped_x[0]), 2 * I], dtype="bfloat16")
+                self._fp8_gateup(*self.unzipped_x, self.o1)
+
         self.recv_dout = recv_dout
         self.dispatch_done_event = event
 
-        self.m_indices = deep_gemm.gen_m_indices(
-            self.tokens_per_expert_gpu, self.m_start_wgrad[-1], FP8_ALIGN)
-
-        self.x = deep_gemm.token_gather(
-            self.unzipped_x[0], self.ordered_to_atomic, self.unzipped_x[1])
+        if self.recompute_moe_gate_up:
+            self.x = dequant_input(*self.unzipped_x)
+        else:
+            self._gen_m_indices()
+            self.x = deep_gemm.token_gather(
+                self.unzipped_x[0], self.ordered_to_atomic, self.unzipped_x[1])
         del self.unzipped_x
 
         self.rowmap = deep_gemm.gen_rowmap(self.recv_token_indices, self.tokens_per_expert_gpu)
 
     def _backward_fp8_bf16_wgrad_wait(self):
-        w_gateup, w_down = self.w_gateup, self.w_down
-        E, I, H = w_down.shape
-        w_gateup_n = get_quant_weight(w_gateup)
-        w_down_n = get_quant_weight(w_down)
-
+        E, I, H = self.w_down.shape
         REPLICA = self.num_replicas > 0
-        M = sum(self.ks_cpu[:E])
+        M = self.m_start[E]
+
+        self.w_gateup_m = get_quant_weight(self.w_gateup)
+        self.w_down_m = get_quant_weight(self.w_down)
+
         if REPLICA:
             w_gateup_replica_grad, w_down_replica_grad = self._get_replica_grads()
 
@@ -933,8 +903,10 @@ class TeraMoENode:
         ############################ GEMM BACKWARD #############################
 
         if REPLICA:
-            (w_gateup_replica, w_down_replica), event = self._weight_sync((w_gateup_n, w_down_n))
-            self.m_indices, self.m_indices_replica = self.m_indices[:M], self.m_indices[M:] - E
+            # FP8 重计算需等待所有 replica 完成, 否则会被第二次 weight_sync 覆盖
+            if self.recompute_moe_gate_up:
+                dist.all_reduce(paddle.empty([1], dtype="int32"), group=self.group)
+            event = self._weight_sync()
 
         deep_gemm.set_num_sms(0)
 
@@ -949,14 +921,10 @@ class TeraMoENode:
 
         recv_indices = self.recv_token_indices
         num_zipped_tokens = len(recv_indices)
-        num_unzipped_tokens = self.m_start_wgrad[-1]
+        num_unzipped_tokens = self.m_start[-1]
 
         do2 = paddle.empty([num_unzipped_tokens, I], dtype="bfloat16")
-        deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
-            (do3_fp8[:M], do3_scale[:, :M].contiguous().T), w_down_n, do2[:M], self.m_indices)
-        deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
-            (do3_fp8[M:], do3_scale[:, M:].contiguous().T), w_down_replica, do2[M:],
-            self.m_indices_replica) if REPLICA else ()
+        self._fp8_down(do3_fp8, do3_scale.T, do2)
         del do3_fp8, do3_scale
 
         ######### SWIGLU_GRAD ##########
@@ -966,18 +934,14 @@ class TeraMoENode:
         del self.o1, do2, self.unzipped_probs
 
         if not REPLICA:
-            bf16_weight_grad(self.x, do1, w_gateup, self.ks_cpu, self.grouped_layout)
-            bf16_weight_grad(o2, do3, w_down, self.ks_cpu, self.grouped_layout)
+            bf16_weight_grad(self.x, do1, self.w_gateup, self.ks_cpu, self.grouped_layout)
+            bf16_weight_grad(o2, do3, self.w_down, self.ks_cpu, self.grouped_layout)
             del self.x, do1, o2, do3
 
         ######### GATEUP_GRAD ##########
 
         dx = paddle.empty([num_unzipped_tokens, H], dtype="bfloat16")
-        deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
-            (do1_fp8[:M], do1_scale[:, :M].contiguous().T), w_gateup_n, dx[:M], self.m_indices)
-        deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
-            (do1_fp8[M:], do1_scale[:, M:].contiguous().T), w_gateup_replica, dx[M:],
-            self.m_indices_replica) if REPLICA else ()
+        self._fp8_gateup(do1_fp8, do1_scale.T, dx)
         del do1_fp8, do1_scale
 
         drecv_x, drecv_probs = paddle.nn.functional.moe_unpermute(
@@ -1004,11 +968,12 @@ class TeraMoENode:
         if REPLICA:
             paddle.base.core.nvprof_nvtx_push("wgrad")
             deep_gemm.set_num_sms(self.num_calc_sms)
-            bf16_weight_grad(self.x[:M], do1[:M], w_gateup, self.ks_cpu[:E],
+            bf16_weight_grad(self.x[:M], do1[:M], self.w_gateup, self.ks_cpu[:E],
                              self.grouped_layout[:E])
             bf16_weight_grad(self.x[M:], do1[M:], w_gateup_replica_grad, self.ks_cpu[E:],
                              self.grouped_layout[E:]) if REPLICA else ()
-            bf16_weight_grad(o2[:M], do3[:M], w_down, self.ks_cpu[:E], self.grouped_layout[:E])
+            bf16_weight_grad(o2[:M], do3[:M], self.w_down, self.ks_cpu[:E],
+                             self.grouped_layout[:E])
             bf16_weight_grad(o2[M:], do3[M:], w_down_replica_grad, self.ks_cpu[E:],
                              self.grouped_layout[E:]) if REPLICA else ()
             paddle.base.core.nvprof_nvtx_pop()
@@ -1018,43 +983,50 @@ class TeraMoENode:
     def _backward_serial(self, dout: Tensor):
         ########################### COMBINE BACKWARD ###########################
 
-        with cached_notify_guard() as event:
-            recv_dout, _, _, _, _, event = self.buffer.dispatch(
-                dout, handle=self.handle, async_finish=True, previous_event=event,
-                allocate_on_comm_stream=False)
+        recv_dout, _, _, _, _, event = self.buffer.dispatch(
+            dout, handle=self.handle, async_finish=True, allocate_on_comm_stream=False)
 
-        w_gateup, w_down = self.w_gateup, self.w_down
-        E, I, H = w_down.shape
         if self.fp8:
-            w_gateup_n = get_quant_weight(w_gateup)
-            w_down_n = get_quant_weight(w_down)
+            x, scale = self.x
+        else:
+            x = self.x
+        del self.x
 
-        # 先 unzip 再 dequant, 与 baseline 保持一致
-        x, rowmap, _, scale = paddle.nn.functional.moe_permute(
-            self.recv_x[0] if self.fp8 else self.recv_x,  # recv_x
-            self.recv_x[1] if self.fp8 else None,  # recv_scale
-            self.recv_token_indices,
-            paddle.empty(self.recv_token_indices.shape, dtype="float32"),  # placeholder
-            padding_alignment=FP8_ALIGN, num_experts=self.num_permute_experts,
-            tokens_per_expert=self.tokens_per_expert, using_ue8m0_scale=True)
-        del self.recv_x
-
+        E, I, H = self.w_down.shape
         REPLICA = self.num_replicas > 0
+        M = self.m_start[E]
+
+        if self.recompute_moe_gate_up:
+            self.o1 = paddle.empty([len(x), 2 * I], dtype="bfloat16")
+            deep_gemm.set_num_sms(self.num_calc_sms)
+            if self.fp8:
+                self._fp8_gateup(x, scale, self.o1)
+            else:
+                self._bf16_gateup(x, self.o1)
+            deep_gemm.set_num_sms(0)
+
         if REPLICA:
             w_gateup_replica_grad, w_down_replica_grad = self._get_replica_grads()
+
+        if self.fp8:
+            self.w_gateup_m = get_quant_weight(self.w_gateup)
+            self.w_down_m = get_quant_weight(self.w_down)
 
         event.current_stream_wait()
 
         ############################ GEMM BACKWARD #############################
 
-        if REPLICA:
-            (w_gateup_replica, w_down_replica), event = self._weight_sync(
-                (w_gateup_n, w_down_n) if self.fp8 else (w_gateup, w_down))
+        # NOTES: FP8 重计算用的是 t, 反向用的是 n, 所以要再同步一次 weight, BF16 则不用重发
+        ws_overlap = REPLICA and (self.fp8 or not self.recompute_moe_gate_up)
+        if ws_overlap:
+            if self.recompute_moe_gate_up:
+                dist.all_reduce(paddle.empty([1], dtype="int32"), group=self.group)
+            event = self._weight_sync()
 
         if H % QUANT_BLOCK_SIZE == 0:
-            prioritize_comm_stream() if REPLICA else ()
+            prioritize_comm_stream() if ws_overlap else ()
             do3, do3_fp8, do3_scale = deep_gemm.token_scatter(
-                recv_dout, rowmap, self.tokens_per_expert_gpu, len(self.o1), FP8_ALIGN,
+                recv_dout, self.rowmap, self.tokens_per_expert_gpu, len(self.o1), FP8_ALIGN,
                 quant=self.fp8 is not None)
             assert self.fp8 or (do3_fp8 is None and do3_scale is None)
         else:
@@ -1066,30 +1038,26 @@ class TeraMoENode:
                 tokens_per_expert=self.tokens_per_expert)
         del recv_dout
 
-        event.current_stream_wait() if REPLICA else ()
-        M = sum(self.ks_cpu[:E])
+        event.current_stream_wait() if ws_overlap else ()
 
         if self.fp8:
             do2 = paddle.empty([len(do3), I], dtype="bfloat16")
-            deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
-                (do3_fp8[:M], do3_scale[:, :M].contiguous().T), w_down_n, do2[:M], self.m_indices)
-            deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
-                (do3_fp8[M:], do3_scale[:, M:].contiguous().T), w_down_replica, do2[M:],
-                self.m_indices_replica) if REPLICA else ()
+            self._fp8_down(do3_fp8, do3_scale.T, do2)
             del do3_fp8, do3_scale
 
             do1, dprobs, o2, do1_fp8, do1_scale = deep_gemm.weighted_swiglu_grad(
                 self.o1, self.unzipped_probs, do2, **self.activation, inplace=True, quant=True)
             del self.o1, do2, self.unzipped_probs
 
-            bf16_weight_grad(o2[:M], do3[:M], w_down, self.ks_cpu[:E], self.grouped_layout[:E])
+            bf16_weight_grad(o2[:M], do3[:M], self.w_down, self.ks_cpu[:E],
+                             self.grouped_layout[:E])
             bf16_weight_grad(o2[M:], do3[M:], w_down_replica_grad, self.ks_cpu[E:],
                              self.grouped_layout[E:]) if REPLICA else ()
             del o2, do3
 
             x_dequant = dequant_input(x, scale)
             del x, scale
-            bf16_weight_grad(x_dequant[:M], do1[:M], w_gateup, self.ks_cpu[:E],
+            bf16_weight_grad(x_dequant[:M], do1[:M], self.w_gateup, self.ks_cpu[:E],
                              self.grouped_layout[:E])
             bf16_weight_grad(x_dequant[M:], do1[M:], w_gateup_replica_grad, self.ks_cpu[E:],
                              self.grouped_layout[E:]) if REPLICA else ()
@@ -1098,26 +1066,22 @@ class TeraMoENode:
             event = self._grad_reduce() if REPLICA else None
 
             dx = paddle.empty([len(do1_fp8), H], dtype="bfloat16")
-            deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
-                (do1_fp8[:M], do1_scale[:, :M].contiguous().T), w_gateup_n, dx[:M], self.m_indices)
-            deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
-                (do1_fp8[M:], do1_scale[:, M:].contiguous().T), w_gateup_replica, dx[M:],
-                self.m_indices_replica) if REPLICA else ()
+            self._fp8_gateup(do1_fp8, do1_scale.T, dx)
             del do1_fp8, do1_scale
         else:
             do2 = paddle.empty([len(do3), I], dtype="bfloat16")
-            deep_gemm.m_grouped_bf16_gemm_nt_contiguous(do3[:M], w_down, do2[:M], self.m_indices)
-            deep_gemm.m_grouped_bf16_gemm_nt_contiguous(
-                do3[M:], w_down_replica, do2[M:], self.m_indices_replica) if REPLICA else ()
+            self._bf16_down(do3, do2, transpose=True)
 
             do1, dprobs, o2, _, _ = deep_gemm.weighted_swiglu_grad(
                 self.o1, self.unzipped_probs, do2, **self.activation, inplace=True)
             del self.o1, do2, self.unzipped_probs
 
-            bf16_weight_grad(x[:M], do1[:M], w_gateup, self.ks_cpu[:E], self.grouped_layout[:E])
+            bf16_weight_grad(x[:M], do1[:M], self.w_gateup, self.ks_cpu[:E],
+                             self.grouped_layout[:E])
             bf16_weight_grad(x[M:], do1[M:], w_gateup_replica_grad, self.ks_cpu[E:],
                              self.grouped_layout[E:]) if REPLICA else ()
-            bf16_weight_grad(o2[:M], do3[:M], w_down, self.ks_cpu[:E], self.grouped_layout[:E])
+            bf16_weight_grad(o2[:M], do3[:M], self.w_down, self.ks_cpu[:E],
+                             self.grouped_layout[:E])
             bf16_weight_grad(o2[M:], do3[M:], w_down_replica_grad, self.ks_cpu[E:],
                              self.grouped_layout[E:]) if REPLICA else ()
             del x, o2, do3
@@ -1125,15 +1089,13 @@ class TeraMoENode:
             event = self._grad_reduce() if REPLICA else None
 
             dx = paddle.empty([len(do1), H], dtype="bfloat16")
-            deep_gemm.m_grouped_bf16_gemm_nt_contiguous(do1[:M], w_gateup, dx[:M], self.m_indices)
-            deep_gemm.m_grouped_bf16_gemm_nt_contiguous(
-                do1[M:], w_gateup_replica, dx[M:], self.m_indices_replica) if REPLICA else ()
+            self._bf16_gateup(do1, dx, transpose=True)
             del do1
 
         ########################## DISPATCH BACKWARD ###########################
 
         drecv_x, drecv_probs = paddle.nn.functional.moe_unpermute(
-            dx, rowmap, self.recv_token_indices, dprobs,
+            dx, self.rowmap, self.recv_token_indices, dprobs,
             total_zipped_tokens=len(self.recv_token_indices), num_experts=self.num_permute_experts)
         del dx, dprobs
 
@@ -1151,7 +1113,7 @@ class TeraMoENode:
     def backward_wait(self) -> [Tensor, Tensor]:
         """Wait for combine to finish and return the combined result."""
         if self.enable_overlap:
-            if self.fp8 and not self.fp8_wgrad:
+            if self.fp8:
                 self._backward_fp8_bf16_wgrad_wait()
         paddle.base.core.nvprof_nvtx_pop()
 
@@ -1160,6 +1122,7 @@ class TeraMoENode:
         input_grads = self.input_grads
         self.combine_done_event.current_stream_wait()
         del self.input_grads, self.combine_done_event
+        del self.w_gateup_m, self.w_gateup_r, self.w_down_m, self.w_down_r
         # The current stream has now waited for combine_done_event, which with replicas is the
         # grad_reduce event (_backward_fp8_bf16_wgrad_wait sets it last), so the master wgrad (current stream) and the
         # replica grads summed into main_grad (comm stream) are ordered before anything recorded on it from here.

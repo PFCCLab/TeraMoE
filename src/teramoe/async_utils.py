@@ -14,7 +14,25 @@ class AsyncLoad:
         self._pin = None
         self._event = None
 
-    def __call__(self, x: Any, dtype=None) -> Tensor:
+    def __call__(self, x: Any, *xs, dtype=None) -> Tensor | list[Tensor]:
+        """Copy one or many arrays to device.
+        If multiple arrays are given, the arrays should be flatten."""
+        if not xs:
+            return self._load_once(x, dtype)
+
+        sizes, x_flat = [len(x)], list(x)
+        for x in xs:
+            sizes.append(len(x))
+            x_flat += x
+        x_flat = self._load_once(x_flat, dtype)
+
+        offset, output = 0, []
+        for size in sizes:
+            output.append(x_flat[offset : offset + size])
+            offset += size
+        return output
+
+    def _load_once(self, x: Any, dtype=None) -> Tensor:
         assert self._pin is None, (
             "The previous copy is not finished, call wait() first before reuse for another copy.")
 

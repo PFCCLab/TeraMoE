@@ -36,6 +36,7 @@ USE_FP8 = False
 USE_FP8_WGRAD = False
 USE_SONIC_MOE = False
 USE_SITU = False
+RECOMPUTE_GATEUP = False
 CHUNK_SIZE = 4096
 NUM_REPLICAS = 0
 LONG_RUN = 0
@@ -136,12 +137,15 @@ def run_layer(moe_layer, hidden_states, out_grad, profile=None, timers=None):
     # test
     hidden_states = hidden_states.detach()
     hidden_states.stop_gradient = False
+    mem_0 = paddle.cuda.memory_allocated()
     with paddle.amp.auto_cast(enable=True, dtype="bfloat16"):
         out, _ = moe_layer(hidden_states.clone())
+    mem_1 = paddle.cuda.memory_allocated()
     out.backward(out_grad)
 
     if profile is None:
-        return out, hidden_states.grad, *weight_grads
+        active_mem = mem_1 - mem_0 - out.nbytes
+        return out, hidden_states.grad, *weight_grads, active_mem
 
     if timers is not None:
         for timer in timers.timers.values():
@@ -207,10 +211,24 @@ def run_layer_long(moe_layer, hidden_states):
         print(*row, sep="\t")
 
 
+def cosine_similarity(x, y, rowwise):
+    """计算 [-1.0, 1.0] 之间的 cos 相似性, 比 atol/rtol 更能衡量梯度的相对误差."""
+    if not rowwise:
+        x, y = x.flatten(), y.flatten()
+    # 需要 double 精度, 否则可能算出 >1.0
+    cos = F.cosine_similarity(x.float64(), y.float64(), axis=-1, eps=0)
+    if rowwise:
+        cos = cos.min()
+    return float(cos)
+
+
 def check(fleet_out, teramoe_out):
-    names = ["out", "hs_grad", "w1_grad", "w2_grad", "shared_w1_grad", "shared_w2_grad"]
+    names = ["out", "hs_grad", "w1_grad", "w2_grad", "shared_w1_grad", "shared_w2_grad", "mem"]
     ok = True
     for name, ref, tgt in zip(names, fleet_out, teramoe_out):
+        if name == "mem":
+            print(f"mem: rc={RECOMPUTE_GATEUP:d} ref={ref/2**30:.3f} tgt={tgt/2**30:.3f}")
+            continue
         diff = (ref.float() - tgt.float()).abs()
         avg, max = float(diff.mean()), float(diff.max())
         if max == 0:
@@ -218,9 +236,7 @@ def check(fleet_out, teramoe_out):
         elif ((USE_FP8 and USE_FP8_WGRAD and name.startswith("w")) or
               (USE_SITU and name == "hs_grad") or
               (NUM_REPLICAS > 0 and not name.startswith("shared"))):
-            # cos 相似性比 atol/rtol 更能衡量梯度的相对误差
-            cos = float(F.cosine_similarity(
-                ref.flatten().float64(), tgt.flatten().float64(), axis=0, eps=0))
+            cos = cosine_similarity(ref, tgt, rowwise=not name.startswith("w"))
             print(f"{name}: avg={avg:e} max={max:e} cos={cos:.6f}")
             ok = ok and cos > 0.999
         else:
@@ -259,6 +275,8 @@ def main():
         situ_glu_plain_fusion=True,
         activation_situ_beta=4.0,
         activation_situ_linear_beta=25.0,
+        recompute_granularity="selective",
+        recompute_modules=["moe_gate_up"] if RECOMPUTE_GATEUP else [],
     )
 
     mlp_spec = MLPSublayersSpec(
@@ -357,6 +375,8 @@ if __name__ == "__main__":
     parser.add_argument("--fp8-wgrad", action="store_true", help="Use fp8 wgrad")
     parser.add_argument("--sonic-moe", action="store_true", help="Use sonic moe for baseline")
     parser.add_argument("--situ", action="store_true", help="Use situ")
+    parser.add_argument("--recompute-gateup", action="store_true",
+                        help="Recompute gate_up_proj for o1 in backward")
     parser.add_argument("--chunk-size", type=int, default=4096,
                         help="Specify number of tokens per task")
     parser.add_argument("--replicas", type=int, default=0,
@@ -369,6 +389,7 @@ if __name__ == "__main__":
     USE_FP8_WGRAD = args.fp8_wgrad
     USE_SONIC_MOE = args.sonic_moe
     USE_SITU = args.situ
+    RECOMPUTE_GATEUP = args.recompute_gateup
     CHUNK_SIZE = args.chunk_size
     NUM_REPLICAS = args.replicas
     LONG_RUN = args.long_run

@@ -181,6 +181,7 @@ def forward_autograd(
         else:
             activation = {"activation": 3, "arg0": situ_beta, "arg1": situ_linear_beta}
     barrier_async = getattr(config, "moe_ep_barrier_async", True)
+    recompute_moe_gate_up = getattr(custom_map, "recompute_moe_gate_up", False)
 
     hs_2d = hidden_states.view([-1, hidden_states.shape[-1]])
     buffer = get_buffer(group, get_hidden_bytes(hs_2d), get_replica_bytes(num_replicas, H, I))
@@ -193,7 +194,7 @@ def forward_autograd(
     node = TeraMoENode(
         buffer, hs_2d, topk_weights, topk_indices, w_gateup, w_down, group, num_experts,
         fp8, fp8_wgrad, chunk_size, num_calc_sms, num_replicas, combine_overlap_ratio, activation,
-        barrier_async)
+        barrier_async, recompute_moe_gate_up)
     node.bwd_hook = bwd_hook
 
     fn_args, fn_out = (), ()
